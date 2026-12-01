@@ -32,6 +32,23 @@ def fixed_chunks(page: dict, size: int = 1200, overlap: int = 200) -> list[dict]
     return out
 
 
+def _split_blocks(lines: list[str]) -> list[str]:
+    """Split lines into paragraphs on blank lines outside ``` code fences."""
+    blocks, cur, in_code = [], [], False
+    for line in lines:
+        if _FENCE.match(line):
+            in_code = not in_code
+        if not in_code and not line.strip():
+            if cur:
+                blocks.append("\n".join(cur).strip())
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        blocks.append("\n".join(cur).strip())
+    return [b for b in blocks if b]
+
+
 def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
     """One chunk per section, text prefixed with its breadcrumb.
 
@@ -45,8 +62,56 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    out: list[dict] = []
+    path: list[tuple[int, str]] = []
+    buf: list[str] = []
+    in_code = False
+    title = page["title"]
+
+    def emit(crumb: str, text: str) -> None:
+        out.append(_chunk(page, len(out), crumb, f"{crumb}\n\n{text}"))
+
+    def flush() -> None:
+        body = "\n".join(buf).strip()
+        buf.clear()
+        if not body:
+            return
+        crumb = " > ".join([title] + [t for _, t in path])
+        if len(body) <= max_chars:
+            emit(crumb, body)
+            return
+        piece = ""
+        for block in _split_blocks(body.splitlines()):
+            if piece and len(piece) + 2 + len(block) > max_chars:
+                emit(crumb, piece)
+                piece = block
+            else:
+                piece = f"{piece}\n\n{block}" if piece else block
+        if piece:
+            emit(crumb, piece)
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+            buf.append(line)
+            continue
+        if not in_code:
+            m = _HEADING.match(line)
+            if m:
+                level, text = len(m.group(1)), m.group(2).strip()
+                if level == 1:
+                    if path:
+                        flush()
+                    path.clear()
+                else:
+                    flush()
+                    while path and path[-1][0] >= level:
+                        path.pop()
+                    path.append((level, text))
+                continue
+        buf.append(line)
+    flush()
+    return out
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

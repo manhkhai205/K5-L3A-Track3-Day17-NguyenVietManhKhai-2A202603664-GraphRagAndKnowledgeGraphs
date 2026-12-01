@@ -86,18 +86,41 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {tid}: {desc}" for tid, desc in TOPICS.items())
+    prompt = (
+        f"Title: {page['title']}\n"
+        f"Slug: {page['slug']}\n"
+        f"Section: {page.get('section', '')}\n\n"
+        f"Valid topic ids:\n{topic_list}\n\n"
+        f"Markdown:\n{page['markdown'][:9500]}"
+    )
+    raw = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1024)
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):
+        data = {}
+    summary = str(data.get("summary") or page["title"]).strip()
+    raw_topics = data.get("topics") or []
+    if isinstance(raw_topics, str):
+        raw_topics = [raw_topics]
+    topics = list(dict.fromkeys(str(t).strip() for t in raw_topics if str(t).strip() in TOPICS))[:3]
+    if not topics:
+        is_example = page.get("section") == "examples" or page["slug"].startswith("examples")
+        topics = ["examples"] if is_example else ["getting-started"]
+    raw_facts = data.get("facts") or []
+    if isinstance(raw_facts, str):
+        raw_facts = [raw_facts]
+    facts = [str(f).strip() for f in raw_facts if str(f).strip()]
+    return {"summary": summary, "topics": topics, "facts": facts}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
-    cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
+    cached = json.loads(NOTES_FILE.read_text(encoding="utf-8")) if NOTES_FILE.exists() else {}
     todo = [p for p in pages if p["slug"] not in cached]
     if todo:
         print(f"  enriching {len(todo)} pages with {config.WORKERS} workers ...")
         for page, notes in zip(todo, llm.pmap(page_notes, todo)):
             cached[page["slug"]] = notes
-        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False))
+        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False), encoding="utf-8")
     return {p["slug"]: cached[p["slug"]] for p in pages}
 
 
@@ -115,8 +138,27 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    ordered = sorted(pages, key=lambda p: p["slug"])
+    sh = {p["slug"]: shingles(p["markdown"], 5) for p in ordered}
+    dup: dict[str, str] = {}
+    canonicals: set[str] = set()
+    for i, a in enumerate(ordered):
+        sa_slug = a["slug"]
+        sa = sh[sa_slug]
+        if sa_slug in dup or not sa:
+            continue
+        for b in ordered[i + 1:]:
+            sb_slug = b["slug"]
+            sb = sh[sb_slug]
+            if sb_slug in dup or sb_slug in canonicals or not sb:
+                continue
+            if a.get("section", "") == b.get("section", ""):
+                continue
+            inter = len(sa & sb)
+            if inter and inter / len(sa | sb) >= threshold:
+                dup[sb_slug] = sa_slug
+                canonicals.add(sa_slug)
+    return dup
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +169,19 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    mem_txt = "\n".join(f"[{slug}] {fact}" for slug, fact in member_facts) or "(none)"
+    rel_txt = "\n".join(f"[{slug}] {fact}" for slug, fact in related_facts) or "(none)"
+    dup_txt = "\n".join(f"- {d} (duplicate of {c})" for d, c in duplicates) or "(none)"
+    valid_topics = ", ".join(sorted(TOPICS))
+    prompt = (
+        f"Topic: {topic} — {TOPICS.get(topic, '')}\n"
+        f"Valid topic ids for ## Related topics: {valid_topics}\n\n"
+        f"Member facts (from pages tagged with this topic):\n{mem_txt}\n\n"
+        f"Related facts from OTHER pages (compare carefully for cross-page conflicts):\n{rel_txt}\n\n"
+        f"Near-duplicate pages omitted from facts:\n{dup_txt}\n\n"
+        f"Cite each source in its own square brackets, e.g. [slug-a] [slug-b]."
+    )
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=8192).strip()
 
 
 def build(limit: int | None = None) -> dict:
@@ -186,9 +239,9 @@ def build(limit: int | None = None) -> dict:
 
 def _save_index_cost(name: str, stats: dict) -> None:
     path = config.OUT / "index_costs.json"
-    data = json.loads(path.read_text()) if path.exists() else {}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     data[name] = stats
-    path.write_text(json.dumps(data, indent=2))
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 # --------------------------------------------------------------------- 4. ask
